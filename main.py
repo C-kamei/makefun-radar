@@ -6,7 +6,9 @@ Reads every snapshot in $MAKEFUN_INPUT_DIR (default /input) and writes
 Method: for each game, 17 hand-built trend features are standardised
 with fitted means/scales and scored by a logistic model fitted on the
 12 public practice snapshots. A platform-wide gate (median log-slope
-of all games) answers [] on weeks where nothing is breaking out.
+of all games) answers [] on weeks where nothing is breaking out, and
+a one-day-spike filter drops established games whose final day is 10x
+their own usual level — a fading spike, not a breakout.
 Deterministic: no randomness, no clock, no network, stdlib only.
 """
 
@@ -81,6 +83,12 @@ MIN_PROB = 0.2
 MAX_PICKS = 10
 ELIGIBLE_VISITS = 25000
 TARGET_VISITS = 100000
+# A one-day spike: an established game whose final day is this many times
+# its own usual level is treated as a fading spike, not a breakout (see
+# spike_ratio). 10 sits in the middle of the 9-11 plateau measured on the
+# 12 practice snapshots; genuine steady ramps top out near 8x.
+SPIKE_RATIO = 10.0
+SPIKE_MIN_PRIOR_DAYS = 7
 
 
 def mean(values):
@@ -134,6 +142,30 @@ def up_fraction(values):
         return 0.0
     ups = sum(1 for a, b in zip(values, values[1:]) if b > a)
     return ups / (len(values) - 1)
+
+
+def spike_ratio(game):
+    """Last day's visits over the median of the earlier days.
+
+    An established game whose final day dwarfs its own usual level
+    usually had a one-day spike that fades within days (the brief's
+    spike archetype), not a breakout: across the 12 practice snapshots,
+    established games at 10x or more broke out 0 times in 69, while
+    moderate 2-8x jumps broke out ~14% of the time. New launches are
+    exempt: with fewer than SPIKE_MIN_PRIOR_DAYS nonzero earlier days
+    there is no "usual level" to compare against, and a launch ramp
+    looks identical to a spike by this ratio alone.
+    """
+    d = [float(v) for v in game["daily_visits"]]
+    if len(d) < 2:
+        return 0.0
+    prior = d[:-1]
+    if sum(1 for v in prior if v > 0) < SPIKE_MIN_PRIOR_DAYS:
+        return 0.0
+    med = median(prior)
+    if med <= 0.0:
+        return 0.0
+    return d[-1] / med
 
 
 def features(game, plat_med_last3):
@@ -203,6 +235,10 @@ def rank_snapshot(snapshot):
     scored = []
     for g in games:
         if g["visits"] >= ELIGIBLE_VISITS:
+            continue
+        # One-day spike: a final day 10x the game's own usual level is a
+        # fading spike, not a breakout, however high the model scores it.
+        if spike_ratio(g) >= SPIKE_RATIO:
             continue
         scored.append((breakout_prob(g, plat_med_last3), g["id"]))
     scored.sort(key=lambda t: (-t[0], t[1]))
